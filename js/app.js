@@ -4,7 +4,7 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&a
 const ic = n => `<span class="ms">${n}</span>`, HR = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'], BL = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 const fmtD = t => { const d = new Date(t + 'T00:00:00'); return HR[d.getDay()] + ', ' + d.getDate() + ' ' + BL[d.getMonth()] + ' ' + d.getFullYear(); };
 const skel = n => '<div class="card">' + '<div class="sk"></div>'.repeat(n) + '</div>';
-let TOK = localStorage.getItem('siam_t') || '', B = null, MC = {}, INF = {}, LASTD = '', idleT;
+let TOK = localStorage.getItem('siam_t') || '', B = null, MC = {}, MT = {}, FC = {}, INF = {}, SP = null, LASTD = '', idleT;
 
 function toast(m, er) { const t = $('#toast'); t.textContent = m; t.className = 'on' + (er ? ' er' : ''); clearTimeout(toast.h); toast.h = setTimeout(() => t.className = '', er ? 4500 : 2200); }
 // ---- API: POST text/plain (anti-CORS preflight), dedupe in-flight, SWR ----
@@ -12,21 +12,49 @@ async function call(action, data) {
   const r = await fetch(GAS_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action, data, token: TOK }) });
   const j = await r.json(); if (j.code === 401) { logout(); throw new Error(j.message); } if (!j.success) throw new Error(j.message); return j.data;
 }
-const READ = /^(boot|dashboard|jadwal|form|lapsi|murid|lapKeh|matriks|adminList|userList|auditList|deScan)/; let EP = 0;
+// ---- Aturan cache & kecepatan ----
+// READ = aksi baca (boleh di-cache & digabung). Selain itu dianggap TULIS: seluruh cache ditandai basi (tetap tampil seketika, lalu disegarkan).
+const READ = /^(boot|startup|dashboard|jadwal|form|lapsiList|murid|lapKeh|matriks|riwayat|adminList|userList|auditList|deScan|arsipList|backupList)$/, BATCHABLE = /^(boot|dashboard|jadwal|form|lapsiList|murid|riwayat|matriks|arsipList|backupList|userList|auditList|adminList)$/;
+const FRESH = { dashboard: 15e3, jadwal: 15e3, lapsiList: 10e3 }, PERSIST = /^(dashboard|jadwal|lapsiList|murid|riwayat|adminList|userList)/;
+let EP = 0, BQ = [], BT = null, NOBATCH = false, _pt;
+const jdFrom = x => ({ tanggal: x.tanggal, items: x.items, pesan: x.pesan });
 function api(a, d) {
-  if (!READ.test(a)) { EP++; return call(a, d); }
-  const k = EP + a + JSON.stringify(d || {}); return INF[k] || (INF[k] = call(a, d).finally(() => delete INF[k]));
+  if (!READ.test(a)) { EP++; MT = {}; FC = {}; return call(a, d); }
+  if (SP && a === 'dashboard') return SP.then(S => S ? S.dashboard : call(a, d)); // saat startup berjalan: pakai hasilnya, tidak minta lagi
+  if (SP && a === 'jadwal' && B && d && d.tanggal === B.today) return SP.then(S => S ? jdFrom(S.dashboard) : call(a, d));
+  const k = EP + a + JSON.stringify(d || {});
+  return INF[k] || (INF[k] = (BATCHABLE.test(a) && !(d && d.arsip) ? qcall(a, d) : call(a, d)).finally(() => delete INF[k]));
 }
-function swr(a, d, cb) { // tampilkan cache seketika, lalu segarkan di latar belakang
+// Penggabung: beberapa pembacaan pada saat yang sama dikirim sebagai SATU permintaan (maks. 6) -> lebih sedikit eksekusi server.
+function qcall(a, d) { return new Promise((res, rej) => { BQ.push({ a, d, res, rej }); if (!BT) BT = setTimeout(flushB, 0); }); }
+function flushB() { const q = BQ; BQ = []; BT = null; for (let i = 0; i < q.length; i += 6) sendB(q.slice(i, i + 6)); }
+async function sendB(q) {
+  if (NOBATCH || q.length === 1) return q.forEach(x => call(x.a, x.d).then(x.res, x.rej));
+  let r; try { r = await call('batch', { calls: q.map(x => ({ action: x.a, data: x.d })) }); if (!Array.isArray(r)) throw new Error('Aksi tidak dikenal.'); } catch (e) { if (/tidak dikenal/i.test(e.message)) NOBATCH = true; return q.forEach(x => call(x.a, x.d).then(x.res, x.rej)); } // backend lama/gagal: satu per satu
+  q.forEach((x, i) => { const it = r && r[i]; if (it && it.code === 401) { logout(); x.rej(new Error(it.message)); } else if (it && it.success) x.res(it.data); else x.rej(new Error(it ? it.message : 'Gagal memuat data.')); });
+}
+function seed(a, d, x) { const k = a + JSON.stringify(d || {}); MC[k] = x; MT[k] = Date.now(); persist(); }
+function swr(a, d, cb) { // tampilkan cache seketika; segarkan di latar belakang hanya bila sudah melewati batas kesegaran
   const k = a + JSON.stringify(d || {}), c = MC[k]; if (c) cb(c);
-  return api(a, d).then(x => { MC[k] = x; if (JSON.stringify(x) !== JSON.stringify(c)) cb(x); return x; }).catch(e => { if (!c) toast(e.message, 1); });
+  if (c && Date.now() - (MT[k] || 0) < (FRESH[a] || 30e3)) return Promise.resolve(c);
+  const e0 = EP; // jawaban untuk permintaan yang dimulai SEBELUM sebuah penulisan sudah basi: jangan disimpan/dianggap segar
+  return api(a, d).then(x => { if (EP !== e0) { if (!c) cb(x); return x; } MC[k] = x; MT[k] = Date.now(); persist(); if (JSON.stringify(x) !== JSON.stringify(c)) cb(x); return x; }).catch(e => { if (!c) toast(e.message, 1); });
 }
+// Cache disimpan di perangkat per pengguna (maks. hari yang sama & 6 jam) agar halaman langsung terisi saat aplikasi dibuka ulang. Dihapus saat keluar.
+const PKEY = () => 'siam_mc_' + (B && B.user ? B.user.UserID : '');
+function persist() { clearTimeout(_pt); _pt = setTimeout(() => { try { if (!B || !B.user) return; const o = {}; let tot = 0; Object.keys(MC).forEach(k => { if (!PERSIST.test(k)) return; const t = JSON.stringify(MC[k]); if (t.length > 80000 || tot + t.length > 1500000) return; tot += t.length; o[k] = [MT[k] || 0, MC[k]]; }); localStorage.setItem(PKEY(), JSON.stringify(o)); } catch (e) {} }, 800); }
+function loadPersisted() { try { const o = JSON.parse(localStorage.getItem(PKEY()) || '{}'), now = Date.now(), hr = new Date().toDateString(); Object.keys(o).forEach(k => { const t = o[k][0]; if (t && now - t < 6 * 3600e3 && new Date(t).toDateString() === hr && !(k in MC)) { MC[k] = o[k][1]; MT[k] = t; } }); } catch (e) {} }
+// Cache form absensi (90 dtk): dibuka instan dari hasil prefetch, lalu divalidasi ulang di latar belakang.
+const fkey = (j, t, ar) => j + '|' + t + '|' + (ar || '');
+function prefetchForm(j, t) { const k = fkey(j, t), h = FC[k], e0 = EP; if (h && Date.now() - h.t < 90e3) return; api('form', { jadwalId: j, tanggal: t }).then(d => { if (EP === e0) FC[k] = { t: Date.now(), d: d }; }).catch(() => {}); }
+const prefForms = d => { if (B.user.Role !== 'Admin') ((d && d.items) || []).filter(i => i.status === 'belum').slice(0, 3).forEach(i => prefetchForm(i.JadwalID, d.tanggal)); };
+
 function dl(r, mime) { const bin = atob(r.b64), a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); const l = document.createElement('a'); l.href = URL.createObjectURL(new Blob([a], { type: mime })); l.download = r.nama; l.click(); setTimeout(() => URL.revokeObjectURL(l.href), 5000); }
 function modal(html) { const m = document.createElement('div'); m.className = 'mod'; m.innerHTML = '<div class="mb">' + html + '</div>'; m.onclick = e => { if (e.target === m) m.remove(); }; document.body.appendChild(m); m.close = () => m.remove(); return m; }
 const confirmBox = (t, ok) => new Promise(res => { const m = modal(`<h2>${t}</h2><div class="row" style="margin-top:16px;justify-content:flex-end"><button class="btn sec" id="n">Batal</button><button class="btn" id="y">${ok || 'Ya'}</button></div>`); $('#n', m).onclick = () => { m.close(); res(false); }; $('#y', m).onclick = () => { m.close(); res(true); }; });
 
 // ---- Login & sesi ----
-function logout() { TOK = ''; B = null; MC = {}; localStorage.removeItem('siam_t'); localStorage.removeItem('siam_b'); loginView(); }
+function logout() { TOK = ''; B = null; MC = {}; MT = {}; FC = {}; SP = null; localStorage.removeItem('siam_t'); localStorage.removeItem('siam_b'); Object.keys(localStorage).filter(k => k.indexOf('siam_mc_') === 0).forEach(k => localStorage.removeItem(k)); loginView(); }
 function loginView(err) {
   $('#app').innerHTML = `<div class="login"><div class="lc"><img class="lg" src="${LOGO()}" alt="SIAM"><h1>SIAM</h1><h3 style="margin:4px 0 8px">Sistem Informasi Absensi Murid</h3><span class="pill" style="background:#dbe1ff;color:#00389e">MTS NEGERI 1 KOTA BEKASI</span>
   <p class="sub" style="margin:12px 0">Silakan masuk dengan akun yang diberikan oleh Operator Madrasah</p>${err ? `<div class="alert" role="alert"><b>Gagal Autentikasi</b><br>${esc(err)}</div>` : ''}
@@ -38,11 +66,21 @@ function loginView(err) {
 }
 async function start() {
   if (!TOK) return loginView(); const c = localStorage.getItem('siam_b');
-  if (c) { try { B = JSON.parse(c); shell(); route(); } catch (e) { B = null; } } // buka instan dari cache lokal
-  try { B = await api('boot'); localStorage.setItem('siam_b', JSON.stringify(B)); shell(); if (B.user.WajibGantiPassword === '1') location.hash = '#/pass'; route(); prefetch(); }
-  catch (e) { if (!B) loginView(e.message); }
+  SP = api('startup').then(S => S && S.boot && S.dashboard ? S : null).catch(() => null); // SATU permintaan: data awal + dashboard (backend lama: kembali ke boot)
+  if (c) { try { B = JSON.parse(c); loadPersisted(); shell(); route(); } catch (e) { B = null; } } // buka instan dari cache lokal
+  const S = await SP; SP = null; if (!TOK) return;
+  try {
+    const nb = S ? S.boot : await api('boot'), baru = JSON.stringify(nb) !== JSON.stringify(B);
+    if (S && S.dashboard) { seed('dashboard', {}, S.dashboard); seed('jadwal', { tanggal: nb.today }, jdFrom(S.dashboard)); }
+    B = nb; localStorage.setItem('siam_b', JSON.stringify(B));
+    if (B.user.WajibGantiPassword === '1') { shell(); location.hash = '#/pass'; route(); return; }
+    if (baru || !$('#pg')) shell(); if (baru) route(); prefetch();
+  } catch (e) { if (!B) loginView(e.message); }
 }
-function prefetch() { const q = () => { swr('dashboard', {}, () => {}); swr('jadwal', { tanggal: B.today }, () => {}); }; 'requestIdleCallback' in window ? requestIdleCallback(q) : setTimeout(q, 300); }
+function prefetch() { // pemanasan di latar belakang: hanya data yang paling mungkin dibuka berikutnya (form hari ini, laporan wali)
+  const u = B.user, q = () => { swr('dashboard', {}, prefForms); swr('jadwal', { tanggal: B.today }, () => {}); if (u.IsWaliKelas === '1') { swr('lapsiList', { tanggal: B.today, semua: 1 }, () => {}); if (u.KelasBinaanID) swr('murid', { kelasId: u.KelasBinaanID }, () => {}); } };
+  'requestIdleCallback' in window ? requestIdleCallback(q) : setTimeout(q, 300);
+}
 ['click', 'keydown', 'touchstart'].forEach(ev => addEventListener(ev, () => { clearTimeout(idleT); if (TOK) idleT = setTimeout(() => { toast('Sesi berakhir karena tidak aktif.', 1); logout(); }, 30 * 60e3); }, { passive: true }));
 
 // ---- Shell & routing ----
@@ -71,7 +109,7 @@ function route() {
   $('#side').classList.remove('open'); $('#scr').classList.remove('open'); f(h.slice(1).map(decodeURIComponent)); scrollTo(0, 0);
 }
 addEventListener('hashchange', route);
-addEventListener('pointerdown', e => { const a = e.target.closest('a[data-pf]'); if (a) { const [j, t] = a.dataset.pf.split('|'); api('form', { jadwalId: j, tanggal: t }).catch(() => {}); } });
+addEventListener('pointerdown', e => { const a = e.target.closest('a[data-pf]'); if (a) { const [j, t] = a.dataset.pf.split('|'); prefetchForm(j, t); } });
 const PG = {};
 const pill = s => `<span class="pill ${s === 'terisi' ? 'Hadir' : s === 'belum' ? 'Sakit' : 'Pending'}">${s === 'terisi' ? '✓ Sudah Diisi' : s === 'belum' ? '⏳ Belum Diisi' : 'Digantikan'}</span>`;
 
@@ -116,9 +154,9 @@ PG.absen = () => {
 };
 function markDone(jid, tgl) { Object.keys(MC).forEach(k => { const d = MC[k]; if (d && d.items && d.tanggal === tgl) { const i = d.items.find(x => x.JadwalID === jid); if (i && i.status === 'belum') { i.status = 'terisi'; if (d.kartu) { d.kartu.terisi++; d.kartu.belum--; } } } }); }
 PG.form = ([jid, tgl, ar]) => {
-  const el = $('#pg'); el.innerHTML = skel(8);
-  api('form', { jadwalId: jid, tanggal: tgl, arsip: ar }).then(d => {
-    const M = d.murid, N = M.length, J = d.jadwal, F = { st: {}, ket: {}, f: 'all', q: '' }; M.forEach(m => { F.st[m.NISN] = m.status; F.ket[m.NISN] = m.ket; });
+  const el = $('#pg'), fk = fkey(jid, tgl, ar), hit = !ar && FC[fk], fresh = hit && Date.now() - hit.t < 90e3, e0 = EP, cur = () => (location.hash || '').indexOf('#/form/' + jid + '/' + tgl) === 0; let dirty = false;
+  const draw = d => {
+    dirty = false; const M = d.murid, N = M.length, J = d.jadwal, F = { st: {}, ket: {}, f: 'all', q: '' }; M.forEach(m => { F.st[m.NISN] = m.status; F.ket[m.NISN] = m.ket; });
     const rowH = (m, i) => `<div class="mr" data-n="${m.NISN}"><span class="no">${i + 1}</span><div class="nm"><b>${esc(m.Nama)}</b><small>${m.NISN} · ${m.JK}</small>${m.lap ? `<span class="pill ${m.lap.Status}" style="margin-top:4px">ⓘ ${m.lap.Status} — dilaporkan wali kelas${m.lap.Keterangan ? ' (' + esc(m.lap.Keterangan) + ')' : ''}</span>` : ''}</div><div class="seg" role="group" aria-label="Status ${esc(m.Nama)}">${['Hadir', 'Sakit', 'Izin', 'Alpa'].map(s => `<button data-s="${s}" aria-label="${s}" class="${F.st[m.NISN] === s ? 'on s' + s[0] : ''}">${s[0]}</button>`).join('')}</div></div>`;
     el.innerHTML = `<div class="card"><div class="row"><h2 class="gr">Isi Absensi / Kelas ${esc(J.Kelas)} — ${esc(J.Mapel)}</h2>${d.sudah ? '<span class="pill Hadir">Sudah dikirim · Pertemuan ke-' + d.pertemuan + '</span>' : ''}</div>
     <div class="grid g4" style="margin-top:12px"><div><span class="sub">Kelas</span><br><b class="mg">${esc(J.Kelas)}</b></div><div><span class="sub">Mata Pelajaran</span><br><b class="mg">${esc(J.Mapel)}</b></div><div><span class="sub">Jam ke-${J.JamKe}</span><br><b class="mg">${J.JamMulai}–${J.JamSelesai}</b></div><div><span class="sub">Tanggal</span><br><b class="mg">${fmtD(J.tanggal)}</b></div></div><div class="chips" id="ch"></div></div>
@@ -129,14 +167,19 @@ PG.form = ([jid, tgl, ar]) => {
     const sync = () => { const c = cnt(); $('#ch').innerHTML = ['Hadir', 'Sakit', 'Izin', 'Alpa'].map(s => `<span class="pill ${s}">${s}: ${c[s]}</span>`).join('') + `<span class="pill Pending">Belum Dikonfirmasi: ${c.b}</span>`; $('#sv').disabled = c.b > 0; $('#bm').textContent = c.b ? c.b + ' dari ' + N + ' murid belum dikonfirmasi' : 'Semua murid terkonfirmasi'; $('#bm').className = 'pill ' + (c.b ? 'Sakit' : 'Hadir'); };
     const filt = () => $$('.mr[data-n]').forEach(r => { const m = M.find(x => x.NISN === r.dataset.n), q = F.q.toLowerCase(); r.style.display = (!q || m.Nama.toLowerCase().includes(q) || m.NISN.includes(q)) && (F.f === 'all' || (F.f === 'belum' ? !F.st[m.NISN] : !!m.lap)) ? '' : 'none'; });
     const paint = n => { const r = $(`.mr[data-n="${n}"]`); $$('.seg button', r).forEach(b => { const on = F.st[n] === b.dataset.s; b.className = on ? 'on s' + b.dataset.s[0] : ''; }); };
-    $('#ml').onclick = e => { const b = e.target.closest('button[data-s]'); if (!b) return; const n = b.closest('.mr').dataset.n; F.st[n] = b.dataset.s; paint(n); sync(); if (F.f === 'belum') filt(); };
-    $('#q').oninput = e => { F.q = e.target.value; filt(); }; $('#fl').onchange = e => { F.f = e.target.value; filt(); };
+    $('#ml').onclick = e => { const b = e.target.closest('button[data-s]'); if (!b) return; dirty = true; const n = b.closest('.mr').dataset.n; F.st[n] = b.dataset.s; paint(n); sync(); if (F.f === 'belum') filt(); };
+    $('#q').oninput = e => { dirty = true; F.q = e.target.value; filt(); }; $('#fl').onchange = e => { dirty = true; F.f = e.target.value; filt(); };
     $('#all').onclick = async () => { const tg = M.filter(m => !F.st[m.NISN] && !m.lap), ex = M.filter(m => !F.st[m.NISN] && m.lap).length; if (!tg.length) return toast('Tidak ada murid berstatus Belum Dikonfirmasi.');
-      if (await confirmBox(`${tg.length} murid akan ditandai Hadir.${ex ? ` ${ex} murid dengan laporan wali kelas dikecualikan.` : ''}`, 'Tandai Hadir')) { tg.forEach(m => { F.st[m.NISN] = 'Hadir'; paint(m.NISN); }); sync(); } };
+      if (await confirmBox(`${tg.length} murid akan ditandai Hadir.${ex ? ` ${ex} murid dengan laporan wali kelas dikecualikan.` : ''}`, 'Tandai Hadir')) { dirty = true; tg.forEach(m => { F.st[m.NISN] = 'Hadir'; paint(m.NISN); }); sync(); } };
     $('#sv').onclick = async () => { const b = $('#sv'); b.disabled = true; b.textContent = 'Menyimpan…'; try { await api('simpan', { jadwalId: jid, tanggal: tgl, status: F.st, ket: F.ket }); markDone(jid, tgl); toast('Absensi tersimpan ✓'); location.hash = '#/absen'; } catch (x) { toast(x.message, 1); b.disabled = false; b.innerHTML = ic('lock') + ' Simpan & Konfirmasi'; } };
     sync();
     if (d.readonly) { $('#sv').style.display = 'none'; $('#all').style.display = 'none'; $('#ml').style.pointerEvents = 'none'; $('#bm').textContent = 'Mode lihat saja' + (d.alasan ? ' — ' + d.alasan : ''); $('#bm').className = 'pill Pending'; }
-  }).catch(e => { el.innerHTML = `<div class="card"><div class="alert">${esc(e.message)}</div><a class="btn sec" href="#/absen">Kembali</a></div>`; });
+  };
+  if (fresh) draw(hit.d); else el.innerHTML = skel(8); // dari hasil prefetch: tampil seketika
+  api('form', { jadwalId: jid, tanggal: tgl, arsip: ar }).then(d => {
+    if (!ar && EP === e0) FC[fk] = { t: Date.now(), d: d };
+    if (!cur()) return; if (!fresh) draw(d); else if (!dirty && JSON.stringify(d) !== JSON.stringify(hit.d)) draw(d); // validasi ulang: jangan menimpa isian pengguna
+  }).catch(e => { if (!fresh && cur()) el.innerHTML = `<div class="card"><div class="alert">${esc(e.message)}</div><a class="btn sec" href="#/absen">Kembali</a></div>`; });
 };
 
 // ---- Laporan ketidakhadiran (wali) ----
@@ -152,7 +195,7 @@ PG.lapsi = () => {
       + '<div style="border-top:3px solid #dbe1ff;margin:24px 0 16px"></div><h2 style="font-size:17px;margin-bottom:8px">Laporan Ketidakhadiran Murid Kelas Lainnya</h2>'
       + (oth.length ? tb(oth, false) : '<p class="sub">Belum ada laporan dari kelas lainnya pada tanggal ini.</p>'); });
   $('#dt').onchange = load; load();
-  if (w) { api('murid', { kelasId: u.KelasBinaanID }).then(m => { $('#mu').innerHTML = m.map(x => `<option value="${x.NISN}">${esc(x.Nama)}</option>`).join(''); });
+  if (w) { swr('murid', { kelasId: u.KelasBinaanID }, m => { const sl = $('#mu'); if (!sl) return; const cv = sl.value; sl.innerHTML = m.map(x => `<option value="${x.NISN}">${esc(x.Nama)}</option>`).join(''); if (cv) sl.value = cv; });
     $('#sv').onclick = async () => { try { await api('lapsiSimpan', { tanggal: $('#dt').value, nisn: $('#mu').value, status: $('#st').value, ket: $('#kt').value }); toast('Laporan tersimpan ✓'); $('#kt').value = ''; load(); } catch (e) { toast(e.message, 1); } };
     $('#ls').onclick = async e => { const b = e.target.closest('[data-d]'); if (b && await confirmBox('Hapus laporan ini?', 'Hapus')) { try { await api('lapsiHapus', { id: b.dataset.d }); load(); } catch (x) { toast(x.message, 1); } } }; }
 };
@@ -297,5 +340,4 @@ function logoCard(el) {
 }
 
 if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
-syncLogo();
-start();
+if (TOK) start().finally(() => 'requestIdleCallback' in window ? requestIdleCallback(syncLogo) : setTimeout(syncLogo, 1500)); else { syncLogo(); start(); } // pengguna masuk: logo dicek setelah data utama
