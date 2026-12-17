@@ -94,3 +94,19 @@ td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:middle}t
 .lp.ak tr{grid-template-areas:"nama status" "kelas waktu" "info info" "aksi aksi"}
 .lp .c-aksi{grid-area:aksi;justify-self:end}
 }
+
+/* Rekap Absensi: chip S/I/A dengan penanda "!" dan keterangan perbedaan status */
+.rk .rkc{display:inline-flex;align-items:center;margin-right:8px;white-space:nowrap}
+.rk .ex{border:0;background:#fee2e2;color:#991b1b;border-radius:99px;width:22px;height:22px;margin-left:4px;padding:0;font-weight:800;font-size:13px;line-height:22px;cursor:pointer}
+.rk .dt{display:none}.rk .dt.on{display:table-row}
+.rk .dt td{background:#fffbeb;color:#78350f;font-size:13px;line-height:1.6}
+@media(max-width:640px){
+.rk tr{grid-template-areas:"nama nama" "kelas nisn" "rekap rekap"}
+.rk .r-nama{grid-area:nama;font-weight:600}
+.rk .r-kelas{grid-area:kelas}
+.rk .r-nisn{grid-area:nisn;text-align:right}
+.rk .r-rekap{grid-area:rekap}
+.rk .r-kelas,.rk .r-nisn{font-size:13px;color:var(--tx2)}
+.rk .dt.on{display:grid;grid-template-areas:none;padding:8px 10px;border-radius:8px;background:#fffbeb}
+.rk .dt td{grid-column:1/-1}
+}
