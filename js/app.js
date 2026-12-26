@@ -4,13 +4,16 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&a
 const ic = n => `<span class="ms">${n}</span>`, HR = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'], BL = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 const fmtD = t => { const d = new Date(t + 'T00:00:00'); return HR[d.getDay()] + ', ' + d.getDate() + ' ' + BL[d.getMonth()] + ' ' + d.getFullYear(); };
 const skel = n => '<div class="card">' + '<div class="sk"></div>'.repeat(n) + '</div>';
-let TOK = localStorage.getItem('siam_t') || '', B = null, MC = {}, MT = {}, FC = {}, INF = {}, SP = null, LASTD = '', idleT;
+let TOK = localStorage.getItem('siam_t') || '', B = null, MC = {}, MT = {}, FC = {}, INF = {}, SP = null, PRE = null, LASTD = '', idleT;
 
 function toast(m, er) { const t = $('#toast'); t.textContent = m; t.className = 'on' + (er ? ' er' : ''); clearTimeout(toast.h); toast.h = setTimeout(() => t.className = '', er ? 4500 : 2200); }
 // ---- API: POST text/plain (anti-CORS preflight), dedupe in-flight, SWR ----
-async function call(action, data) {
-  const r = await fetch(GAS_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action, data, token: TOK }) });
-  const j = await r.json(); if (j.code === 401) { logout(); throw new Error(j.message); } if (!j.success) throw new Error(j.message); return j.data;
+async function call(action, data, sd) { // sd = {action, data}: minta data segar sekaligus dalam respons penulisan
+  const req = () => fetch(GAS_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action, data, token: TOK, sesudah: sd }) });
+  let r; try { r = await req(); } catch (e) { if (!READ.test(action)) throw e; await new Promise(ok => setTimeout(ok, 700)); r = await req(); } // hanya pembacaan yang diulang
+  const j = await r.json(); if (j.code === 401) { logout(); throw new Error(j.message); } if (!j.success) throw new Error(j.message);
+  if (sd && j.sesudah && j.sesudah.success) seed(sd.action, sd.data, j.sesudah.data); // data segar langsung masuk cache: tanpa permintaan kedua
+  return j.data;
 }
 // ---- Aturan cache & kecepatan ----
 // READ = aksi baca (boleh di-cache & digabung). Selain itu dianggap TULIS: seluruh cache ditandai basi (tetap tampil seketika, lalu disegarkan).
@@ -18,8 +21,8 @@ const READ = /^(boot|startup|dashboard|jadwal|form|lapsiList|murid|lapKeh|lapRek
 const FRESH = { dashboard: 15e3, jadwal: 15e3, lapsiList: 10e3 }, PERSIST = /^(dashboard|jadwal|lapsiList|murid|riwayat|adminList|userList)/;
 let EP = 0, BQ = [], BT = null, NOBATCH = false, _pt;
 const jdFrom = x => ({ tanggal: x.tanggal, items: x.items, pesan: x.pesan });
-function api(a, d) {
-  if (!READ.test(a)) { EP++; MT = {}; FC = {}; return call(a, d); }
+function api(a, d, sd) {
+  if (!READ.test(a)) { EP++; MT = {}; FC = {}; return call(a, d, sd); }
   if (SP && a === 'dashboard') return SP.then(S => S ? S.dashboard : call(a, d)); // saat startup berjalan: pakai hasilnya, tidak minta lagi
   if (SP && a === 'jadwal' && B && d && d.tanggal === B.today) return SP.then(S => S ? jdFrom(S.dashboard) : call(a, d));
   const k = EP + a + JSON.stringify(d || {});
@@ -60,13 +63,16 @@ function loginView(err) {
   <p class="sub" style="margin:12px 0">Silakan masuk dengan akun yang diberikan oleh Operator Madrasah</p>${err ? `<div class="alert" role="alert"><b>Gagal Autentikasi</b><br>${esc(err)}</div>` : ''}
   <form id="lf"><label>Username / NIP *</label><input name="u" autocomplete="username" required placeholder="Masukkan username atau NIP…"><label>Kata Sandi *</label><div class="pw"><input name="p" type="password" autocomplete="current-password" required><button type="button" id="eye" aria-label="Tampilkan">${ic('visibility')}</button></div>
   <p class="sub" style="margin:8px 0 14px">Lupa password? Hubungi Admin.</p><button class="btn" style="width:100%" id="lb">${ic('login')} Masuk ke Aplikasi</button></form><p class="sub" style="margin-top:16px">Versi 1.0 • © 2026 MTs Negeri 1 Kota Bekasi</p></div></div>`;
+  hangat();
   $('#eye').onclick = () => { const i = $('input[name=p]'); i.type = i.type === 'password' ? 'text' : 'password'; };
   $('#lf').onsubmit = async e => { e.preventDefault(); const b = $('#lb'); b.disabled = true; b.textContent = 'Memproses…';
-    try { const r = await call('login', { username: e.target.u.value, password: e.target.p.value }); TOK = r.token; localStorage.setItem('siam_t', TOK); start(); } catch (x) { loginView(x.message); } };
+    try { const r = await call('login', { username: e.target.u.value, password: e.target.p.value, bundle: 1 }); TOK = r.token; localStorage.setItem('siam_t', TOK); PRE = r.boot && r.dashboard ? { boot: r.boot, dashboard: r.dashboard } : null; start(); } catch (x) { loginView(x.message); } };
 }
+// Halaman masuk tampil -> bangunkan server & isi cache tabel di latar (tanpa data). Memakai fetch mentah: tidak pernah memicu keluar.
+function hangat() { if (Date.now() - (hangat.t || 0) < 60000) return; hangat.t = Date.now(); fetch(GAS_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: '{"action":"hangat"}' }).catch(() => {}); }
 async function start() {
   if (!TOK) return loginView(); const c = localStorage.getItem('siam_b');
-  SP = api('startup').then(S => S && S.boot && S.dashboard ? S : null).catch(() => null); // SATU permintaan: data awal + dashboard (backend lama: kembali ke boot)
+  const pre = PRE; PRE = null; SP = pre ? Promise.resolve(pre) : api('startup').then(S => S && S.boot && S.dashboard ? S : null).catch(() => null); // SATU permintaan: data awal + dashboard (backend lama: kembali ke boot)
   if (c) { try { B = JSON.parse(c); loadPersisted(); shell(); route(); } catch (e) { B = null; } } // buka instan dari cache lokal
   const S = await SP; SP = null; if (!TOK) return;
   try {
@@ -77,9 +83,21 @@ async function start() {
     if (baru || !$('#pg')) shell(); if (baru) route(); prefetch();
   } catch (e) { if (!B) loginView(e.message); }
 }
-function prefetch() { // pemanasan di latar belakang: hanya data yang paling mungkin dibuka berikutnya (form hari ini, laporan wali)
-  const u = B.user, q = () => { swr('dashboard', {}, prefForms); swr('jadwal', { tanggal: B.today }, () => {}); if (u.IsWaliKelas === '1') { swr('lapsiList', { tanggal: B.today, semua: 1 }, () => {}); if (u.KelasBinaanID) swr('murid', { kelasId: u.KelasBinaanID }, () => {}); } };
+const diam = () => {};
+function pre(a, d) { // ambil diam-diam ke cache; galat tidak ditampilkan
+  const k = a + JSON.stringify(d || {}); if (MC[k] && Date.now() - (MT[k] || 0) < (FRESH[a] || 30e3)) return; const e0 = EP; api(a, d).then(x => { if (EP === e0) seed(a, d, x); }).catch(diam);
+}
+function prefPage(r) { // data satu menu (payload harus sama persis dengan yang dipakai halamannya)
+  if (!B || !B.user || !TOK) return; const u = B.user, ids = k => u.Role === 'Admin' ? B.mapel.map(x => x.MapelID) : (B.ampu || []).filter(a => a.KelasID === k).map(a => a.MapelID);
+  if (r.startsWith('data/')) pre('adminList', { entity: r.slice(5) }); else if (r === 'akun') pre('userList', {}); else if (r === 'audit') pre('auditList', {}); else if (r === 'arsip') { pre('backupList', {}); pre('arsipList', {}); }
+  else if (r === 'dash') pre('dashboard', {}); else if (r === 'absen') pre('jadwal', { tanggal: LASTD || B.today }); else if (r === 'lapsi') pre('lapsiList', { tanggal: B.today, semua: u.IsWaliKelas === '1' ? 1 : 0 });
+  else if (r === 'riwayat' || r === 'cetak') { const k = B.kelas[0] && B.kelas[0].KelasID, m = k && (B.mapel.find(x => ids(k).includes(x.MapelID)) || {}).MapelID; if (m) r === 'riwayat' ? pre('riwayat', { kelasId: k, mapelId: m, arsip: '' }) : pre('matriks', { kelasId: k, mapelId: m }); }
+}
+function prefetch() { // pemanasan di latar belakang: tahap 1 data harian, tahap 2 menu lain sesuai peran
+  const u = B.user, q = () => { swr('dashboard', {}, prefForms); pre('jadwal', { tanggal: B.today }); if (u.IsWaliKelas === '1') { pre('lapsiList', { tanggal: B.today, semua: 1 }); if (u.KelasBinaanID) pre('murid', { kelasId: u.KelasBinaanID }); } };
   'requestIdleCallback' in window ? requestIdleCallback(q) : setTimeout(q, 300);
+  clearTimeout(prefetch.t); prefetch.t = setTimeout(() => { if (!TOK || !B || (navigator.connection && navigator.connection.saveData)) return; // hemat data: lewati
+    (B.user.Role === 'Admin' ? ['data/Murid', 'data/Guru', 'data/Kelas', 'data/Mapel', 'data/Jadwal', 'akun', 'audit', 'lapsi'] : ['lapsi', 'riwayat', 'cetak']).forEach(prefPage); }, 2000);
 }
 ['click', 'keydown', 'touchstart'].forEach(ev => addEventListener(ev, () => { clearTimeout(idleT); if (TOK) idleT = setTimeout(() => { toast('Sesi berakhir karena tidak aktif.', 1); logout(); }, 30 * 60e3); }, { passive: true }));
 
@@ -98,7 +116,7 @@ function shell() {
   <div class="main"><header class="top"><button class="ib" id="mb" aria-label="Menu">${ic('menu')}</button><span class="ttl">SIAM <span class="sub">/ Sistem Presensi Digital</span></span><span class="sp"></span><div class="prof"><b>${esc(u.NamaLengkap)}</b><small>${u.Role === 'Admin' ? 'Admin' : 'Guru'}${u.IsWaliKelas === '1' ? ' · Wali Kelas ' + esc((B.kelas.find(k => k.KelasID === u.KelasBinaanID) || {}).NamaKelas || '') : ''}</small></div></header><main class="page" id="pg"></main></div></div>`;
   $('#lo').onclick = e => { e.preventDefault(); logout(); };
   $('#mb').onclick = $('#scr').onclick = () => { $('#side').classList.toggle('open'); $('#scr').classList.toggle('open'); };
-  $$('.nav a[data-r]').forEach(a => { const pf = () => { const r = a.dataset.r; if (r.startsWith('data/')) swr('adminList', { entity: r.slice(5) }, () => {}); else if (r === 'akun') swr('userList', {}, () => {}); }; a.onmouseenter = pf; a.ontouchstart = pf; });
+  $$('.nav a[data-r]').forEach(a => { a.onmouseenter = a.ontouchstart = a.onpointerdown = () => prefPage(a.dataset.r); });
   if (window._ip) { $('#inst').style.display = 'flex'; $('#inst').onclick = async e => { e.preventDefault(); window._ip.prompt(); window._ip = null; $('#inst').style.display = 'none'; }; }
 }
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); window._ip = e; const i = $('#inst'); if (i) { i.style.display = 'flex'; i.onclick = async ev => { ev.preventDefault(); e.prompt(); i.style.display = 'none'; }; } });
@@ -196,8 +214,8 @@ PG.lapsi = () => {
       + (oth.length ? tb(oth, false) : '<p class="sub">Belum ada laporan dari kelas lainnya pada tanggal ini.</p>'); });
   $('#dt').onchange = load; load();
   if (w) { swr('murid', { kelasId: u.KelasBinaanID }, m => { const sl = $('#mu'); if (!sl) return; const cv = sl.value; sl.innerHTML = m.map(x => `<option value="${x.NISN}">${esc(x.Nama)}</option>`).join(''); if (cv) sl.value = cv; });
-    $('#sv').onclick = async () => { try { await api('lapsiSimpan', { tanggal: $('#dt').value, nisn: $('#mu').value, status: $('#st').value, ket: $('#kt').value }); toast('Laporan tersimpan ✓'); $('#kt').value = ''; load(); } catch (e) { toast(e.message, 1); } };
-    $('#ls').onclick = async e => { const b = e.target.closest('[data-d]'); if (b && await confirmBox('Hapus laporan ini?', 'Hapus')) { try { await api('lapsiHapus', { id: b.dataset.d }); load(); } catch (x) { toast(x.message, 1); } } }; }
+    $('#sv').onclick = async () => { try { await api('lapsiSimpan', { tanggal: $('#dt').value, nisn: $('#mu').value, status: $('#st').value, ket: $('#kt').value }, { action: 'lapsiList', data: { tanggal: $('#dt').value, semua: w ? 1 : 0 } }); toast('Laporan tersimpan ✓'); $('#kt').value = ''; load(); } catch (e) { toast(e.message, 1); } };
+    $('#ls').onclick = async e => { const b = e.target.closest('[data-d]'); if (b && await confirmBox('Hapus laporan ini?', 'Hapus')) { try { await api('lapsiHapus', { id: b.dataset.d }, { action: 'lapsiList', data: { tanggal: $('#dt').value, semua: w ? 1 : 0 } }); load(); } catch (x) { toast(x.message, 1); } } }; }
 };
 
 // ---- Laporan kehadiran ----
@@ -248,7 +266,7 @@ PG.arsip = () => {
   $('#pg').innerHTML = `<div class="card"><h2>Backup &amp; Restore</h2><p class="sub">Backup menyalin spreadsheet induk dan absensi ke folder SIAM/Backup. Restore otomatis membuat backup cadangan terlebih dahulu.</p><div class="row" style="margin:12px 0"><button class="btn" id="bk">${ic('backup')} Backup Sekarang</button><button class="btn sec" id="sc">${ic('refresh')} Segarkan Cache</button></div><div class="row"><div class="gr"><select id="bl"><option>Memuat…</option></select></div><button class="btn sec" id="rs">${ic('restore')} Restore</button></div></div>
   <div class="card"><h2>Reset Tahun / Semester Baru</h2><p class="sub">Absensi semester berjalan diarsipkan (tetap dapat dibaca), lalu dibuat spreadsheet absensi baru. Data master, jadwal, dan akun dipertahankan.</p><form id="rf" class="row"><div class="gr"><label>Tahun Pelajaran</label><input name="tahun" placeholder="2027/2028" required></div><div class="gr"><label>Semester</label><select name="semester"><option>Ganjil</option><option>Genap</option></select></div><div class="gr"><label>Mulai</label><input type="date" name="mulai" required></div><div class="gr"><label>Selesai</label><input type="date" name="selesai" required></div><button class="btn dg" style="margin-top:22px">Arsipkan &amp; Mulai Baru</button></form></div>
   <div class="card"><h2>Arsip Tahun Pelajaran</h2><div id="ar">${skel(2)}</div></div>`;
-  const ld = () => { api('backupList', {}).then(l => { $('#bl').innerHTML = l.map(t => `<option value="${t}">${t.slice(6, 8)}/${t.slice(4, 6)}/${t.slice(0, 4)} ${t.slice(9, 11)}:${t.slice(11)}</option>`).join('') || '<option value="">Belum ada backup</option>'; }).catch(e => toast(e.message, 1)); api('arsipList', {}).then(r => { $('#ar').innerHTML = r.map(x => `<p><b>${esc(x.TahunPelajaran)} ${esc(x.Semester)}</b> <span class="sub">diarsipkan ${x.TanggalArsip}</span></p>`).join('') || '<p class="sub">Belum ada arsip.</p>'; }); }; ld();
+  const ld = () => { swr('backupList', {}, l => { if (!$('#bl')) return; $('#bl').innerHTML = l.map(t => `<option value="${t}">${t.slice(6, 8)}/${t.slice(4, 6)}/${t.slice(0, 4)} ${t.slice(9, 11)}:${t.slice(11)}</option>`).join('') || '<option value="">Belum ada backup</option>'; }); swr('arsipList', {}, r => { if (!$('#ar')) return; $('#ar').innerHTML = r.map(x => `<p><b>${esc(x.TahunPelajaran)} ${esc(x.Semester)}</b> <span class="sub">diarsipkan ${x.TanggalArsip}</span></p>`).join('') || '<p class="sub">Belum ada arsip.</p>'; }); }; ld();
   $('#bk').onclick = async e => { e.currentTarget.disabled = true; try { toast('Backup ' + await api('backup', {}) + ' selesai ✓'); ld(); } catch (x) { toast(x.message, 1); } e.currentTarget.disabled = false; };
   $('#sc').onclick = async e => { const b = e.currentTarget; b.disabled = true; try { await api('segarkanCache', {}); MC = {}; INF = {}; B = await api('boot'); localStorage.setItem('siam_b', JSON.stringify(B)); toast('Cache disegarkan ✓'); route(); } catch (x) { toast(x.message, 1); } b.disabled = false; };
   $('#rs').onclick = async () => { const t = $('#bl').value; if (t && await confirmBox('Restore data dari backup ini? Data saat ini diganti (backup cadangan dibuat otomatis).', 'Restore')) { try { await api('restore', { t, denganAbsensi: true }); MC = {}; toast('Restore selesai ✓'); } catch (x) { toast(x.message, 1); } } };
@@ -294,16 +312,16 @@ PG.data = ([en]) => {
     $('#pv').onclick = () => { pg--; draw(); }; $('#nx').onclick = () => { pg++; draw(); }; };
   const load = () => swr('adminList', { entity: en }, d => { rows = d; if ($('#tb')) draw(); });
   const form = r => { const ed = !!r, m = modal(`<h2>${ed ? 'Ubah' : 'Tambah'} ${en.replace('_', ' ')}</h2><form id="ff">${F.map(f => fld(f, r && r[f.split(':')[0]], ed, key)).join('')}<div class="row" style="margin-top:16px;justify-content:flex-end"><button type="button" class="btn sec" id="cx">Batal</button><button class="btn">Simpan</button></div></form>`);
-    $('#cx', m).onclick = () => m.close(); $('#ff', m).onsubmit = async e => { e.preventDefault(); const b = $('.btn:not(.sec)', e.target); b.disabled = true; try { await api('adminSave', { entity: en, row: fobj(e.target), baru: !ed }); m.close(); toast('Tersimpan ✓'); if (en === 'Kalender') B = await api('boot'); load(); } catch (x) { toast(x.message, 1); b.disabled = false; } }; };
+    $('#cx', m).onclick = () => m.close(); $('#ff', m).onsubmit = async e => { e.preventDefault(); const b = $('.btn:not(.sec)', e.target); b.disabled = true; try { await api('adminSave', { entity: en, row: fobj(e.target), baru: !ed }, { action: 'adminList', data: { entity: en } }); m.close(); toast('Tersimpan ✓'); if (en === 'Kalender') B = await api('boot'); load(); } catch (x) { toast(x.message, 1); b.disabled = false; } }; };
   if (en === 'Pengaturan') logoCard(el);
   $('#ad').onclick = () => form(null); $('#q').oninput = e => { q = e.target.value; pg = 0; draw(); };
   $('#tb').onclick = async e => { const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.e) form(rows.find(x => String(x[key]) === b.dataset.e));
-    else if (b.dataset.x && await confirmBox('Hapus data ini? Tindakan tercatat di audit log.', 'Hapus')) { try { await api('adminDelete', { entity: en, id: b.dataset.x }); rows = rows.filter(x => String(x[key]) !== b.dataset.x); draw(); toast('Dihapus'); } catch (x) { toast(x.message, 1); } }
+    else if (b.dataset.x && await confirmBox('Hapus data ini? Tindakan tercatat di audit log.', 'Hapus')) { try { await api('adminDelete', { entity: en, id: b.dataset.x }, { action: 'adminList', data: { entity: en } }); rows = rows.filter(x => String(x[key]) !== b.dataset.x); draw(); toast('Dihapus'); } catch (x) { toast(x.message, 1); } }
     else if (b.dataset.g) tplRender(rows.find(x => x.Kode === b.dataset.g)); };
   const im = $('#im'); if (im) im.onclick = () => { const cols = F.map(f => f.split(':')[0]).filter(c => c !== 'Sampai'), m = modal(`<h2>Impor ${en}</h2><p class="sub">Tempel dari Excel (baris pertama = nama kolom). Kolom: <code>${cols.join(' | ')}</code>. NISN dibaca sebagai teks.</p><textarea id="ta" rows="8" placeholder="${cols.join('\t')}"></textarea><div id="ir" class="sub" style="margin:8px 0"></div><div class="row" style="justify-content:flex-end"><button class="btn sec" id="cx">Tutup</button><button class="btn sec" id="pr">Pratinjau</button><button class="btn" id="sm" disabled>Simpan</button></div>`);
     const parse = () => { const L = $('#ta', m).value.split(/\r?\n/).filter(x => x.trim()); if (L.length < 2) return []; const sp = L[0].includes('\t') ? '\t' : L[0].includes(';') ? ';' : ',', H = L[0].split(sp).map(x => x.trim()); return L.slice(1).map(l => { const c = l.split(sp), o = {}; H.forEach((h, i) => o[h] = (c[i] || '').trim()); return o; }); };
-    const run = dry => api('adminImport', { entity: en, rows: parse(), dryRun: dry });
+    const run = dry => api('adminImport', { entity: en, rows: parse(), dryRun: dry }, dry ? undefined : { action: 'adminList', data: { entity: en } });
     $('#cx', m).onclick = () => m.close(); $('#pr', m).onclick = async () => { try { const r = await run(true); $('#ir', m).innerHTML = `Akan ditambah <b>${r.tambah}</b>, diubah <b>${r.ubah}</b>, dilewati <b>${r.lewati}</b>.${r.galat.length ? '<br><span style="color:#ba1a1a">' + r.galat.map(esc).join('<br>') + '</span>' : ''}`; $('#sm', m).disabled = !(r.tambah || r.ubah); } catch (x) { toast(x.message, 1); } };
     $('#sm', m).onclick = async () => { try { const r = await run(false); toast(`Impor selesai: +${r.tambah}, ~${r.ubah}`); m.close(); load(); } catch (x) { toast(x.message, 1); } }; };
   load();
@@ -321,10 +339,10 @@ PG.akun = () => {
   const load = () => swr('userList', {}, d => { rows = d; if ($('#tb')) draw(); });
   const showPw = (pw, t) => modal(`<h2>${t}</h2><p>Password sementara (hanya tampil sekali):</p><p class="mg" style="font-size:24px;margin:12px 0;user-select:all">${esc(pw)}</p><p class="sub">Pengguna wajib menggantinya saat login pertama.</p>`);
   const form = r => { const ed = !!r, m = modal(`<h2>${ed ? 'Ubah' : 'Tambah'} Akun</h2><form id="ff">${ed ? `<input type="hidden" name="UserID" value="${r.UserID}">` : ''}<label>Username</label><input name="Username" required value="${esc(r && r.Username)}"><label>Nama Lengkap</label><input name="NamaLengkap" required value="${esc(r && r.NamaLengkap)}"><label>Peran</label>${sel('Role', [['Guru', 'Guru'], ['Admin', 'Admin']], r && r.Role)}<label>Wali Kelas?</label>${sel('IsWaliKelas', [['0', 'Bukan'], ['1', 'Ya']], r && r.IsWaliKelas)}<label>Kelas Binaan</label>${sel('KelasBinaanID', [['', '—']].concat(B.kelas.map(k => [k.KelasID, k.NamaKelas])), r && r.KelasBinaanID)}<label>Status</label>${sel('Aktif', [['1', 'Aktif'], ['0', 'Nonaktif']], r ? r.Aktif : '1')}<div class="row" style="margin-top:16px;justify-content:flex-end"><button type="button" class="btn sec" id="cx">Batal</button><button class="btn">Simpan</button></div></form>`);
-    $('#cx', m).onclick = () => m.close(); $('#ff', m).onsubmit = async e => { e.preventDefault(); try { const x = await api('userSave', { row: fobj(e.target) }); m.close(); if (x.passwordSementara) showPw(x.passwordSementara, 'Akun dibuat'); else toast('Tersimpan ✓'); load(); } catch (z) { toast(z.message, 1); } }; };
+    $('#cx', m).onclick = () => m.close(); $('#ff', m).onsubmit = async e => { e.preventDefault(); try { const x = await api('userSave', { row: fobj(e.target) }, { action: 'userList', data: {} }); m.close(); if (x.passwordSementara) showPw(x.passwordSementara, 'Akun dibuat'); else toast('Tersimpan ✓'); load(); } catch (z) { toast(z.message, 1); } }; };
   $('#ad').onclick = () => form(null); $('#bk').onclick = async () => { try { toast('Backup ' + await api('backup', {}) + ' selesai ✓'); } catch (x) { toast(x.message, 1); } };
   $('#tb').onclick = async e => { const b = e.target.closest('button'); if (!b) return;
-    try { if (b.dataset.e) form(rows.find(x => x.UserID === b.dataset.e)); else if (b.dataset.r && await confirmBox('Reset password akun ini?', 'Reset')) showPw((await api('userReset', { id: b.dataset.r })).passwordSementara, 'Password direset'); else if (b.dataset.x && await confirmBox('Hapus akun ini?', 'Hapus')) { await api('userDelete', { id: b.dataset.x }); load(); } } catch (x) { toast(x.message, 1); } };
+    try { if (b.dataset.e) form(rows.find(x => x.UserID === b.dataset.e)); else if (b.dataset.r && await confirmBox('Reset password akun ini?', 'Reset')) showPw((await api('userReset', { id: b.dataset.r })).passwordSementara, 'Password direset'); else if (b.dataset.x && await confirmBox('Hapus akun ini?', 'Hapus')) { await api('userDelete', { id: b.dataset.x }, { action: 'userList', data: {} }); load(); } } catch (x) { toast(x.message, 1); } };
   load();
 };
 PG.audit = () => { $('#pg').innerHTML = `<div class="card"><h2>Audit Log (200 terbaru)</h2><div id="tb">${skel(5)}</div></div>`; swr('auditList', {}, d => { if ($('#tb')) $('#tb').innerHTML = `<div class="tw"><table><tr><th>Waktu</th><th>Peran</th><th>Aksi</th><th>Entitas</th><th>ID</th><th>Perubahan</th></tr>${d.map(x => `<tr><td>${esc(x.Waktu)}</td><td>${esc(x.Peran)}</td><td><b>${esc(x.Aksi)}</b></td><td>${esc(x.Entitas)}</td><td>${esc(x.IDEntitas)}</td><td><small class="sub">${esc((x.NilaiBaru || x.NilaiLama).slice(0, 120))}</small></td></tr>`).join('')}</table></div>`; }); };

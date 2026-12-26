@@ -110,3 +110,7 @@ td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:middle}t
 .rk .dt.on{display:grid;grid-template-areas:none;padding:8px 10px;border-radius:8px;background:#fffbeb}
 .rk .dt td{grid-column:1/-1}
 }
+
+/* Umpan balik sentuh instan (tanpa jeda) */
+button,a,select,input{touch-action:manipulation}
+.btn:active,.nav a:active,.seg button:active,.ib:active{filter:brightness(.9)}
