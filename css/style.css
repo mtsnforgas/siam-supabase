@@ -114,3 +114,7 @@ td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:middle}t
 /* Umpan balik sentuh instan (tanpa jeda) */
 button,a,select,input{touch-action:manipulation}
 .btn:active,.nav a:active,.seg button:active,.ib:active{filter:brightness(.9)}
+
+.dbx{display:flex;flex-wrap:wrap;gap:24px;background:#1f1f1f;color:#fff}.dbx>div{flex:1 1 280px}.dbx h2{font-size:2rem;color:#fff}.dbx .btn.sec{color:#fff;background:transparent}
+.hari{display:flex;gap:6px}.hari i{flex:1;height:44px;display:grid;place-items:center;border:1px solid #555;border-radius:10px}.hari i.on{background:#ffd54f;color:#1f1f1f}
+#fc label,#fi label{display:block;margin:10px 0}#fc input,#fc select,#fi input,#fi select{display:block;width:100%}

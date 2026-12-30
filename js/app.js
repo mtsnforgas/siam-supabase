@@ -105,7 +105,7 @@ function prefetch() { // pemanasan di latar belakang: tahap 1 data harian, tahap
 const GRP = { Murid: 'Murid', Guru: 'Murid', Kelas: 'Murid', Mapel: 'Murid', Jadwal: 'Jadwal', Penugasan_Pengganti: 'Jadwal' };
 function menu() {
   const u = B.user, m = [['dash', 'dashboard', 'Dashboard'], ['absen', 'fact_check', 'Isi Absensi'], ['riwayat', 'history', 'Riwayat Absensi'], ['lapsi', 'warning', 'Laporan Ketidakhadiran', u.IsWaliKelas === '1' ? 'Wali Kelas' : ''], ['lap', 'bar_chart', 'Rekap Absensi'], ['cetak', 'print', 'Cetak Daftar Hadir']];
-  if (u.Role === 'Admin') m.push(['data/Murid', 'database', 'Data Master'], ['data/Jadwal', 'calendar_month', 'Jadwal & Pengganti'], ['data/Kalender', 'event', 'Kalender & Libur'], ['akun', 'group', 'Akun'], ['data/DE_Template', 'description', 'Template Dokumen'], ['data/Pengaturan', 'settings', 'Pengaturan'], ['arsip', 'inventory_2', 'Arsip & Backup'], ['audit', 'manage_search', 'Audit Log']);
+  if (u.Role === 'Admin') m.push(['data/Murid', 'database', 'Data Master'], ['data/Jadwal', 'calendar_month', 'Jadwal & Pengganti'], ['data/Kalender', 'event', 'Kalender & Libur'], ['akun', 'group', 'Akun'], ['data/DE_Template', 'description', 'Template Dokumen'], ['data/Pengaturan', 'settings', 'Pengaturan'], ['database', 'database', 'Database'], ['arsip', 'inventory_2', 'Arsip & Backup'], ['audit', 'manage_search', 'Audit Log']);
   return m.concat([['pass', 'lock', 'Ubah Password']]);
 }
 function shell() {
@@ -129,6 +129,38 @@ function route() {
 addEventListener('hashchange', route);
 addEventListener('pointerdown', e => { const a = e.target.closest('a[data-pf]'); if (a) { const [j, t] = a.dataset.pf.split('|'); prefetchForm(j, t); } });
 const PG = {};
+PG.database = () => {
+  const pg = $('#pg'); if (B.user.Role !== 'Admin') return;
+  const run = (d, btn, ok) => { if (btn) btn.disabled = true; return api('db', d).then(x => { if (ok) toast(x.pesan || ok); if (x.mode) gambar(x); else if (btn) btn.disabled = false; }).catch(e => { toast(e.message, 1); if (btn) btn.disabled = false; }); };
+  const opt = (v, list) => list.map(o => `<option value="${o[0]}"${String(v) === String(o[0]) ? ' selected' : ''}>${o[1]}</option>`).join('');
+  const gambar = x => {
+    if (!location.hash.startsWith('#/database')) return;
+    const c = x.cfg, s = x.mode === 'supabase';
+    pg.innerHTML = `<h1>Database</h1><p>Pilih tempat data disimpan. Perpindahan menyalin seluruh data dan bisa dibalik kapan saja.</p>
+<div class="card dbx"><div><small>Database aktif</small><h2>${s ? 'Supabase' : 'Spreadsheet'}</h2><p>${s ? 'Data dibaca dan ditulis ke Supabase lewat Apps Script. Spreadsheet menjadi cadangan.' : 'Data dibaca dan ditulis ke Spreadsheet.'}</p>
+${s ? '<button class="btn" id="catat">Catat aktivitas sekarang</button> ' : ''}<button class="btn sec" id="mode">${s ? 'Kembali ke Spreadsheet' : 'Pindah ke Supabase'}</button></div>
+<div><h2>${x.sepi} <small>hari sepi</small></h2><div class="hari">${[1,2,3,4,5,6,7].map(n => `<i class="${n <= x.sepi ? 'on' : ''}">${n === +c.hari ? ic('notifications') : ''}</i>`).join('')}</div>
+<p>Perubahan data terakhir: <b>${esc(x.ubah)}</b>. Supabase Free menjeda project setelah ±7 hari tanpa aktivitas; pengingat dikirim di hari ke-${esc(c.hari)}.</p>${x.galat ? `<p>${esc(x.galat)}</p>` : ''}</div></div>
+<form class="card" id="fc"><h2>Cadangan ke Spreadsheet</h2><p>Saat memakai Supabase, isi database disalin ke Spreadsheet setiap hari.</p>
+<label>Jadwal<select><option>Setiap hari</option></select></label><label>Mulai jam (WIB)<input type="time" name="jamCadang" value="${esc(c.jamCadang)}" required></label>
+<p>Cadangan terakhir: <b>${esc(x.cadangan)}</b></p><button class="btn">Simpan jadwal</button> <button type="button" class="btn sec" id="cad">Cadangkan sekarang</button></form>
+<form class="card" id="fi"><h2>Pengingat anti-jeda</h2><p>Dicek sekali sehari. Bila tidak ada perubahan data selama batas hari, Anda dikirimi email dan WhatsApp.</p>
+<label>Status<select name="aktif">${opt(c.aktif, [['1','Aktif'],['0','Nonaktif']])}</select></label>
+<label>Kirim pengingat<select name="hari">${opt(c.hari, [1,2,3,4,5,6].map(n => [n, `Setelah ${n} hari sepi`]))}</select></label>
+<label>Email tujuan<input type="email" name="email" value="${esc(c.email)}"><small>Kosong = ${esc(x.pemilik)}</small></label>
+<label>Nomor WhatsApp<input name="wa" inputmode="numeric" placeholder="0812…" value="${esc(c.wa)}"><small>Dikirim lewat Fonnte.</small></label>
+<label>Token Fonnte<input type="password" name="token" placeholder="${x.token ? 'Tersimpan (kosong = tetap)' : 'Belum diisi'}" autocomplete="off"></label>
+<label>Jam pengecekan (WIB)<input type="time" name="jamCek" value="${esc(c.jamCek)}" required></label>
+<label>Jaga otomatis<select name="jaga">${opt(c.jaga, [['0','Tidak, cukup ingatkan'],['1','Ya, catat otomatis']])}</select></label>
+<button class="btn">Simpan</button> <button type="button" class="btn sec" id="tes">Kirim tes</button></form>`;
+    const catat = $('#catat'); if (catat) catat.onclick = () => run({ op: 'catat' }, catat, 'Aktivitas dicatat');
+    $('#mode').onclick = e => { if (confirm('Pindahkan database dan salin seluruh data? Pastikan tidak ada yang sedang mengisi.')) { toast('Menyalin data…'); run({ op: 'mode', mode: s ? 'sheet' : 'supabase' }, e.target, 'Database dipindahkan'); } };
+    $('#cad').onclick = e => run({ op: 'cadang' }, e.target, 'Cadangan selesai');
+    $('#tes').onclick = e => run({ op: 'tes' }, e.target, 'Tes dikirim');
+    ['#fc', '#fi'].forEach(id => $(id).onsubmit = e => { e.preventDefault(); run(Object.assign({ op: 'simpan' }, fobj(e.target)), null, 'Tersimpan'); });
+  };
+  pg.innerHTML = '<p>Memuat…</p>'; run({ op: 'info' });
+};
 const pill = s => `<span class="pill ${s === 'terisi' ? 'Hadir' : s === 'belum' ? 'Sakit' : 'Pending'}">${s === 'terisi' ? '✓ Sudah Diisi' : s === 'belum' ? '⏳ Belum Diisi' : 'Digantikan'}</span>`;
 
 // ---- Dashboard ----
